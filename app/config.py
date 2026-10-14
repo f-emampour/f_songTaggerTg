@@ -1,0 +1,169 @@
+"""Application configuration using Pydantic Settings."""
+
+import os
+from pathlib import Path
+from typing import Union
+from pydantic import Field, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def get_default_data_dir() -> Path:
+    target = Path("/data")
+    try:
+        if target.exists() and os.access(target, os.W_OK):
+            return target
+    except Exception:
+        pass
+    return Path("./data").resolve()
+
+
+def get_default_temp_dir() -> Path:
+    target = Path("/tmp/audio-bot")
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+        if os.access(target, os.W_OK):
+            return target
+    except Exception:
+        pass
+    return Path("./temp/audio-bot").resolve()
+
+
+class Settings(BaseSettings):
+    """Central configuration for MusicOverdose audio metadata editor bot."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    # Telegram Bot Token
+    bot_token: str = Field(default="", description="Telegram Bot API Token")
+
+    # Administrators (list of integer Telegram IDs)
+    admin_ids: list[int] = Field(default_factory=list, description="Admin Telegram IDs")
+
+    # Redis Shared Infrastructure & Key Prefixes
+    redis_url: str = Field(default="redis://telegram-redis:6379/2", description="Redis connection URL")
+    bot_prefix: str = Field(default="songtaggerlee", description="Bot prefix for Redis keys")
+    must_join_member_ttl: int = Field(default=86400, description="TTL in seconds for MEMBER status in Redis (24h)")
+    must_join_not_member_ttl: int = Field(default=30, description="TTL in seconds for NOT_MEMBER status in Redis (30s)")
+
+    # Size limits in megabytes
+    max_input_mb: int = Field(default=20, ge=1, le=2000, description="Max input file size in MB")
+    max_output_mb: int = Field(default=50, ge=1, le=2000, description="Max output file size in MB")
+
+    # Concurrency and Job TTL
+    max_concurrent_jobs: int = Field(default=2, ge=1, le=64, description="Max concurrent processing workers")
+    max_user_concurrent_jobs: int = Field(default=1, ge=1, le=10, description="Max concurrent jobs per user")
+    max_global_concurrent_jobs: int = Field(default=10, ge=1, le=128, description="Global maximum concurrent jobs")
+    job_ttl_minutes: int = Field(default=30, ge=1, le=1440, description="TTL in minutes for temporary jobs")
+
+    # Abuse protection and timeouts
+    rate_limit_uploads_per_minute: int = Field(default=5, ge=1, le=120, description="Max uploads per minute per user")
+    ffmpeg_timeout_seconds: int = Field(default=60, ge=5, le=600, description="Timeout for FFmpeg cutting in seconds")
+    ffprobe_timeout_seconds: int = Field(default=15, ge=2, le=120, description="Timeout for FFprobe probing in seconds")
+
+    # Directory Paths & Backups
+    data_dir: Path = Field(default_factory=get_default_data_dir, description="Path to persistent data directory")
+    temp_dir: Path = Field(default_factory=get_default_temp_dir, description="Path to temporary processing directory")
+    backup_retention_days: int = Field(default=7, ge=1, le=90, description="Days to retain database backups")
+
+    # Logging
+    log_level: str = Field(default="INFO", description="Logging level")
+
+    # UX Features
+    show_technical_info: bool = Field(default=True, description="Whether to include technical details")
+    send_cover_separately: bool = Field(default=False, description="Send extracted cover as a separate image on finish")
+    default_filename_format: str = Field(default="{track:02} - {title}", description="Default naming template")
+
+    # Telegram Bot API Mode & Endpoint (Dual Mode: Cloud vs Centralized Local)
+    telegram_api_mode: str = Field(
+        default="cloud",
+        description="API server mode: 'cloud' (official api.telegram.org) or 'local' (centralized Local Bot API)",
+    )
+    telegram_api_base_url: str = Field(
+        default="https://api.telegram.org",
+        description="Telegram Bot API base URL (used when in 'local' mode, or official Telegram URL)",
+    )
+    local_bot_api_data_dir: Path = Field(
+        default=Path("/var/lib/telegram-bot-api"),
+        description="Path to mounted Local Bot API storage directory",
+    )
+
+    @property
+    def is_local_mode(self) -> bool:
+        """Explicit mode resolution: 'local' is authoritative."""
+        return self.telegram_api_mode.lower().strip() == "local"
+
+    @property
+    def effective_api_base_url(self) -> str:
+        """
+        Resolves the active API base URL.
+        mode = cloud -> https://api.telegram.org
+        mode = local -> telegram_api_base_url (defaulting to http://telegram-bot-api:8081 if pointing to official URL or empty)
+        """
+        if self.is_local_mode:
+            url = self.telegram_api_base_url.strip().rstrip("/")
+            if not url or url == "https://api.telegram.org":
+                return "http://telegram-bot-api:8081"
+            return url
+        return "https://api.telegram.org"
+
+    @field_validator("admin_ids", mode="before")
+    @classmethod
+    def parse_admin_ids(cls, v: Union[str, list[int], int, None]) -> list[int]:
+        if v is None or v == "":
+            return []
+        if isinstance(v, int):
+            return [v]
+        if isinstance(v, list):
+            return [int(item) for item in v if str(item).strip()]
+        if isinstance(v, str):
+            res = []
+            for item in v.split(","):
+                item_str = item.strip()
+                if item_str.isdigit() or (item_str.startswith("-") and item_str[1:].isdigit()):
+                    res.append(int(item_str))
+            return res
+        return []
+
+    @property
+    def max_input_bytes(self) -> int:
+        return self.max_input_mb * 1024 * 1024
+
+    @property
+    def max_output_bytes(self) -> int:
+        return self.max_output_mb * 1024 * 1024
+
+    @property
+    def db_path(self) -> Path:
+        return self.data_dir / "bot.db"
+
+    @property
+    def jobs_dir(self) -> Path:
+        return self.temp_dir / "jobs"
+
+    @property
+    def backups_dir(self) -> Path:
+        return self.data_dir / "backups"
+
+    def is_admin(self, user_id: int) -> bool:
+        return user_id in self.admin_ids
+
+
+# Global settings singleton helper
+_settings: Settings | None = None
+
+
+def get_settings() -> Settings:
+    global _settings
+    if _settings is None:
+        _settings = Settings()
+    return _settings
+
+
+def reload_settings() -> Settings:
+    global _settings
+    _settings = Settings()
+    return _settings
